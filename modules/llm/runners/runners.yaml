@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright © 2024–2026 razzfazz.ai GmbH – Member of SEQIS Group.
+#
+# #1516 (operator decision E5) — the ONE source of truth for llama.cpp runner
+# images: which targets exist, what they are called, how they are built.
+#
+# Before this file the same tags were written down three times — in
+# `cli/post-install.sh` (build), again in its publish list, and again in
+# `modules/llm/node-agent/app/drivers/images.py` (what a node pulls). #1497 was
+# exactly that drift: the publish list named a runner nothing builds.
+#
+# ── the tag scheme ──────────────────────────────────────────────────────────
+# ONE repository, the target in the tag:
+#
+#     llama-runner:<engine-build>-<target>
+#
+# The engine build comes FIRST, so `docker images llama-runner` answers "are all
+# targets on the same llama.cpp?" at a glance. The rest names the toolkit and
+# the GPU architecture the binary was compiled for, so the tag alone says where
+# it runs. Rollback is another tag in the same repository, not another
+# repository.
+#
+# This replaces a scheme where the tag could not tell two INCOMPATIBLE binaries
+# apart: `llama-cuda-runner:b11778` (CUDA 12.8, sm_120) and
+# `llama-cuda-gb10-runner:b11778` (CUDA 13.0.2, sm_121a) carried the same tag and
+# differed only by repository name. Pulling the wrong one dies with
+# "CUDA error: no kernel image is available for execution on the device"
+# — measured on the GB10 (.191, 2026-09-05).
+#
+# Every tag is single-architecture by construction (the GB10 target is arm64,
+# the rest amd64), so the hub delivery needs NO multi-arch manifests for
+# runners; only the node-agent image does. Each target states this in `arch`
+# rather than leaving it to this comment: the offline packager fails closed on
+# a runner the packaging host COULD have built (#2154), and it can only tell
+# that from a cross-architecture target if the manifest says so.
+#
+# `legacy` is the pre-#1516 name. It is published as an alias for one cycle so
+# a box pinned via RAZZFAZZ_ENGINE_IMAGE_* keeps resolving.
+
+repository: llama-runner
+
+# The docker build CONTEXT of every target, relative to the stack root. Each
+# target's `dockerfile:` below lives in its own directory, but the context is
+# THIS directory, not that one: the Dockerfiles `COPY llama-server-shim`, which
+# sits beside them here. A build with the target's own directory as context
+# fails only at that COPY, after the base image pull (and, for the CUDA targets,
+# after the compile stage). Every build site reads this key
+# (scripts/lib.sh razzfazz_runner_build_context: init, upgrade, post-install
+# and the packager's build line). By hand:
+#
+#     docker build -t llama-runner:<tag> [--build-arg K=V] \
+#         -f modules/llm/runners/<target-dir>/Dockerfile modules/llm/runners
+build_context: modules/llm/runners
+
+# The llama.cpp release every target should carry. A target that deliberately
+# lags (or follows an upstream image) says so in `engine_build`.
+#
+# #2336 (2026.11-rc1): fleet bump to b11778 (52ffa0274, published 2026-10-21).
+#
+# 2026.11 GA: the fleet follows llama.cpp's STABLE line. Upstream now marks
+# every daily bNNNNN build a pre-release and ships versioned releases; v0.9.0
+# (2026-11-04) is the first one this fleet carries. A stable release is a
+# tagged commit of the same branch, and its release notes name the daily build
+# that carries its binaries ("Nightly build: b12110"). Measured 2026-11-08:
+#   git ls-remote … refs/tags/v0.9.0^{} -> cd959bae99ff4bed22bef2604f45241c09bbb8c8
+#   git ls-remote … refs/tags/b12110    -> cd959bae99ff4bed22bef2604f45241c09bbb8c8
+#   GitHub compare b12110...v0.9.0      -> identical
+# so b12110 IS v0.9.0. The tags keep the build number, because every tool here
+# orders pins by it (check-llama-cpp-pins.py, the advisory ranges, the rollback
+# floor); `engine_release` names the stable version it is.
+# The v0.9.0 GitHub release itself carries no binaries; the Vulkan tarball and
+# the ghcr server image are published under b12110 (image label
+# org.opencontainers.image.revision = cd959bae…, measured).
+# ROCm stays on its measured toolbox build (see its note).
+engine_build: b12110
+engine_release: v0.9.0
+
+# ── #3403: the EXPERIMENTAL channel ─────────────────────────────────────────
+# A second llama.cpp build per hardware line, NEXT TO the stable one above, so a
+# model whose architecture only a newer llama.cpp knows can be served as an
+# add-on without moving the fleet pin. The stable runner stays every node's
+# default (`engine_build`, the RAZZFAZZ_ENGINE_IMAGE_* defaults); the
+# experimental one runs only a deployment that asks for it — a catalogue entry
+# with `runner: experimental` (core/llm/standard-models.yaml), or an explicit
+# `runner_channel: experimental` on the deploy. Experimental means: no
+# stability promise; rollback is re-pinning that one deployment.
+#
+# Targets of this channel say `channel: experimental`; every other target is on
+# the stable channel (the current pin, or a rollback build of it). Each
+# hardware line has at most ONE experimental target — the node agent bakes the
+# same set in (modules/llm/node-agent/app/drivers/images.py, guarded by
+# tests/unit/consistency/test_1516_runner_manifest.py).
+#
+# #3732: b12977 (2026-12-04, commit 1579b02545274244eb159d204218d8dfab37baf0)
+# = llama.cpp v1.1.1, the stable release of the same commit (the same pairing
+# as b12110 = v0.9.0 above). Measured 2026-12-04:
+#   git ls-remote … refs/tags/b12977     -> 1579b02545274244eb159d204218d8dfab37baf0
+#   git ls-remote … refs/tags/v1.1.1^{}  -> 1579b02545274244eb159d204218d8dfab37baf0
+#   GitHub release b12977, published 2026-12-04T07:46Z (pre-release, like every
+#     daily build), assets:
+#     llama-b12977-bin-ubuntu-vulkan-x64.tar.gz, GitHub digest
+#       sha256:0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a
+#     llama-b12977-bin-ubuntu-x64.tar.gz, GitHub digest
+#       sha256:59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b
+#   ghcr.io/ggml-org/llama.cpp:server-b12977 and :server-v1.1.1 -> 404 (no
+#     server image published), so the CPU target installs the CPU tarball
+#     instead of wrapping the server image (llama-cpu/Dockerfile tarball mode).
+# Why b12977: Qwen4 GGUFs say `general.architecture = qwen4exp` and
+# `tokenizer.ggml.pre = qwen4`. Every build from b12110 on has
+# LLM_ARCH_QWEN4EXP in src/llama-arch.cpp, but the `qwen4` pre-tokenizer
+# exists in src/llama-vocab.cpp only from b12969 (llama.cpp #33626), so the
+# stable build fails such a weight at vocabulary load. The inkling2 /
+# inkling2_loop support of the previous experimental build (b12679, #3403) is
+# carried on: GitHub compare b12679...b12977: ahead 298, behind 0, and
+# b12110...b12977: ahead 867, behind 0 — every fix the stable pin carries is in
+# it.
+experimental_build: b12977
+experimental_release: v1.1.1
+experimental_commit: 1579b02545274244eb159d204218d8dfab37baf0
+# #3505: GGUF architectures (`general.architecture`) the experimental build
+# loads and the stable build does not — measured in each build's source:
+#   inkling2, inkling2_loop: src/llama-arch.cpp (b12110: no `inkling`; b12679
+#     and later: LLM_ARCH_INKLING2 "inkling2", LLM_ARCH_INKLING2_LOOP).
+#   qwen4exp (#3732): the architecture IS in b12110's src/llama-arch.cpp; what
+#     the stable build lacks is the `qwen4` pre-tokenizer every such GGUF names
+#     (src/llama-vocab.cpp, from b12969), so it fails the load on the vocabulary.
+# A weight of such an architecture is routed to the experimental runner (or
+# refused while it is off), whatever repository it came from. The node agent
+# bakes the same set in (drivers/images.py EXPERIMENTAL_ONLY_ARCHITECTURES).
+experimental_architectures: [inkling2, inkling2_loop, qwen4exp]
+# #3732: experimental builds this channel carried BEFORE `experimental_build`.
+# A deployment pinned to one of them (`…/llama-runner:b12679-vulkan`, written by
+# the previous release) is still a deployment on the experimental runner: every
+# reader counts its tag as experimental (the manager's experimental_runner_tags,
+# the node's is_experimental_image, `rzfz relaunch-engines`), and a runner
+# upgrade moves such a pin onto the CURRENT experimental build of the same
+# target — never onto the stable runner, whose llama.cpp may not load its
+# model. Tags are `<retired build>-<target suffix>` for the suffixes of the
+# experimental targets below. The node agent bakes the same list in
+# (drivers/images.py RETIRED_EXPERIMENTAL_BUILDS).
+retired_experimental_builds: [b12679]
+
+# #2336: the three advisories that name a FIX COMMIT rather than a build, which
+# check-llama-cpp-pins.py therefore reports as "unmapped". Checked 2026-10-21
+# with the GitHub compare API (compare <fix>...<tag>, status "ahead" = the fix
+# commit is an ancestor of the tag). Every build in this file contains all three.
+# b12110 (v0.9.0): b11778 contains all three and b12110 descends from it
+# (compare b11778...v0.9.0: ahead 332, behind 0, measured 2026-11-08).
+commit_advisories:
+# b12977 (experimental, #3732) descends from b12110 (compare b12110...b12977:
+# ahead 867, behind 0, measured 2026-12-04), so it contains all three too.
+  - {id: GHSA-8947-pfff-2f3c, fix_commit: c78fb909b23758f5e418cf98a69bc8a0ef142fb8, contained_in: [b8940, b11778, b12110, b12977]}
+  - {id: GHSA-vgg9-87g3-85w8, fix_commit: 26a48ad699d50b6268900062661bd22f3e792579, contained_in: [b8940, b11778, b12110, b12977]}
+  # The advisory names c33fe8b8 as both vulnerable and patched; it is the
+  # vocab heap-overflow fix (#14145, 2025-06-13), an ancestor of every build.
+  - {id: GHSA-g4cc-763q-h9h6, fix_commit: c33fe8b8c4427202706b1434e9fc8ab5752c9cac, contained_in: [b8940, b11778, b12110, b12977]}
+
+targets:
+  - target: vulkan
+    tag: b12110-vulkan
+    hardware: amd
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-vulkan/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12110, LLAMA_CPP_SHA256: a5d741940956ec62e8783aee7e5a4c7c761af867d6f027c3277a51e1a3ac59b0}
+    legacy: llama-vulkan-runner:b12110
+    note: >-
+      AMD Strix Halo (gfx1151) and any Vulkan-capable AMD GPU. llama.cpp v0.9.0:
+      upstream's llama-b12110-bin-ubuntu-vulkan-x64.tar.gz, sha256
+      a5d741940956ec62e8783aee7e5a4c7c761af867d6f027c3277a51e1a3ac59b0 (GitHub
+      asset digest, re-measured on download 2026-11-08). Same file layout as the
+      b11778 tarball, same glibc floor (2.34).
+
+  - target: vulkan
+    tag: b11778-vulkan
+    hardware: amd
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-vulkan/Dockerfile
+    # sha256 = GitHub asset digest of llama-b11778-bin-ubuntu-vulkan-x64.tar.gz
+    # (measured 2026-11-24, #3403 review).
+    build_args: {LLAMA_CPP_TAG: b11778, LLAMA_CPP_SHA256: 81218188bd3db05642c528de9433d56d64ecea9ba1f3ec831184478a3978a29c}
+    legacy: llama-vulkan-runner:b11778
+    note: Kept for rollback — the previous pin (b11778) is one `docker tag` away.
+
+  - target: rocm7.2.1
+    tag: b8940-rocm7.2.1
+    # Measured on the box: `llama-server --version` in this toolbox digest says
+    # version 8940 (78433f606). The three GGUF-loader advisory fixes are in that
+    # commit, so check-llama-cpp-pins.py exempts this one build (both keys below).
+    measured_build: 8940
+    advisories_fixed_in_commit: 78433f606
+    hardware: amd
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-rocm/Dockerfile
+    build_args: {}
+    legacy: llama-rocm-runner:rocm-7.2.1
+    note: >-
+      Upstream toolbox image (kyuz0/amd-strix-halo-toolboxes:rocm-7.2.1). The llama.cpp inside is what that
+      toolbox digest carries: b8940 (78433f606), measured. The third-party
+      toolbox lags upstream (the fleet pin is b12110 = v0.9.0); the tag names the real build, not the fleet's. The
+      old tag named only the ROCm version, so the engine build was invisible;
+      the new one carries both.
+      #2336 (2026.11-rc1): stays on b8940. No ROCm 7.2.1 / gfx1151 image of
+      b11778 exists: the toolbox publishes no b11778 build, and upstream's b11778
+      release ships only a ROCm 10.0 tarball (a different toolchain, not a
+      bump of this target). The exemption above still holds: 78433f606 contains
+      the fixes for all three commit-named advisories (compare: identical).
+      2026.11 GA (v0.9.0): still b8940. The toolbox's rocm-7.2.1 tag was last
+      rebuilt 2026-04-26 (digest f85b391c…, Docker Hub, measured 2026-11-08);
+      its active lines are now ROCm 10.0 / TheRock nightlies built from
+      llama.cpp master under timestamp tags — no ROCm 7.2.1 build, and no build
+      named after a stable llama.cpp release, exists. Moving to ROCm 10.0 is a
+      toolchain change with its own box run, not part of this bump.
+
+  - target: cpu
+    tag: b12110-cpu
+    hardware: cpu
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-cpu/Dockerfile
+    build_args: {}
+    legacy: llama-cpu-runner:b12110
+    note: >-
+      Wraps ghcr.io/ggml-org/llama.cpp:server, pinned by digest to server-b12110
+      = llama.cpp v0.9.0 (image label revision cd959bae…, version b12110;
+      index digest sha256:1145e8de…, measured 2026-11-08 with the anonymous
+      ghcr registry API) in the Dockerfile FROM so the CPU build is
+      reproducible instead of tracking a floating tag (#1782). The previous
+      pin's digest was server-b11706 (revision f74e2fa6); the note here used to
+      call it b11778, which it never was. Same layout as before (/app/llama-server,
+      Ubuntu 24.04 base, entrypoint /app/llama-server, LLAMA_ARG_HOST/PORT env).
+
+  - target: cuda12.8-sm120
+    tag: b12110-cuda12.8-sm120
+    hardware: cuda
+    arch: amd64
+    cuda_arch: "120"
+    # #1517: the CUDA compute capability this binary is FOR. `nvidia-smi
+    # --query-gpu=compute_cap` reports it, so the node picks its runner from the
+    # GPU itself instead of a hand-typed class name.
+    compute_cap: "12.0"
+    dockerfile: modules/llm/runners/llama-cuda/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12110}
+    legacy: llama-cuda-runner:b12110
+    note: RTX PRO 6000 Blackwell — compute capability 12.0.
+
+  - target: cuda13.0-sm121a
+    tag: b12110-cuda13.0-sm121a
+    hardware: cuda
+    arch: arm64
+    cuda_arch: 121a-real
+    compute_cap: "12.1"
+    dockerfile: modules/llm/runners/llama-cuda-gb10/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12110}
+    legacy: llama-cuda-gb10-runner:b12110
+    note: >-
+      GB10 / DGX-Spark class — compute capability 12.1, arm64. CUDA 12.8's nvcc
+      does not know sm_121 at all, which is why this cannot share the sm_120
+      image.
+
+  # ── #3403: experimental channel — one target per hardware line ────────────
+  # Same Dockerfiles, same pipeline as the stable targets; only the build args
+  # differ. No `legacy` alias: these names never existed before #1516.
+  - target: vulkan
+    tag: b12977-vulkan
+    channel: experimental
+    hardware: amd
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-vulkan/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12977, LLAMA_CPP_SHA256: 0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a}
+    note: >-
+      Experimental channel (#3403, #3732). upstream's
+      llama-b12977-bin-ubuntu-vulkan-x64.tar.gz, GitHub asset digest sha256
+      0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a
+      (measured 2026-12-04).
+
+  - target: cpu
+    tag: b12977-cpu
+    channel: experimental
+    hardware: cpu
+    arch: amd64
+    dockerfile: modules/llm/runners/llama-cpu/Dockerfile
+    # #3732: upstream published no server image for b12977 (server-b12977 and
+    # server-v1.1.1 -> 404 on ghcr, measured 2026-12-04), so this target uses
+    # the Dockerfile's tarball mode: the digest-pinned ubuntu:24.04 base (the
+    # Vulkan runner's) plus upstream's llama-b12977-bin-ubuntu-x64.tar.gz,
+    # verified against its GitHub asset digest (measured 2026-12-04).
+    build_args: {LLAMA_CPU_BASE: "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac", LLAMA_CPP_TAG: b12977, LLAMA_CPP_SHA256: 59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b}
+    note: Experimental channel (#3403, #3732).
+
+  - target: cuda12.8-sm120
+    tag: b12977-cuda12.8-sm120
+    channel: experimental
+    hardware: cuda
+    arch: amd64
+    cuda_arch: "120"
+    compute_cap: "12.0"
+    dockerfile: modules/llm/runners/llama-cuda/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12977, LLAMA_CPP_COMMIT: 1579b02545274244eb159d204218d8dfab37baf0}
+    note: Experimental channel (#3403, #3732). RTX PRO 6000 Blackwell — compute capability 12.0.
+
+  - target: cuda13.0-sm121a
+    tag: b12977-cuda13.0-sm121a
+    channel: experimental
+    hardware: cuda
+    arch: arm64
+    cuda_arch: 121a-real
+    compute_cap: "12.1"
+    dockerfile: modules/llm/runners/llama-cuda-gb10/Dockerfile
+    build_args: {LLAMA_CPP_TAG: b12977, LLAMA_CPP_COMMIT: 1579b02545274244eb159d204218d8dfab37baf0}
+    note: >-
+      Experimental channel (#3403, #3732). GB10 / DGX-Spark class, arm64: built
+      only on an arm64 builder (#2429); an amd64 packaging host names it as not
+      carried. b12977 built from this Dockerfile on 2026-12-04 (619 s, 2.64 GB;
+      the server-common.cpp patch's count check passed).
