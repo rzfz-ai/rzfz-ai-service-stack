@@ -1,0 +1,21 @@
+{# #4371: a secret's catalogue default is never shown; a non-secret default is. #}
+{% if profile.env_vars %}
+<h2 class="section">Environment Variables</h2>
+<div class="card">
+    <p style="font-size:0.6875rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:var(--text-muted);margin:0 0 0.5rem">{{ profile.env_vars | length }} variables</p>
+    <div class="table-wrap">
+        <table class="rz">
+            <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+            <tbody>
+                {% for var in profile.env_vars %}
+                <tr>
+                    <td><code>{{ var.name }}</code>{% if var.secret %} <span class="badge badge-risk-caution">secret</span>{% endif %}</td>
+                    <td>{% if var.secret %}<span class="hint">not shown</span>{% else %}{{ var.default or '—' }}{% endif %}</td>
+                    <td style="font-size:0.75rem;color:var(--text-muted)">{{ var.description }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}

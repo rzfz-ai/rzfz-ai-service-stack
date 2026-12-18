@@ -1,0 +1,94 @@
+version: 1
+metadata:
+  name: "Module - Open WebUI Native OIDC"
+  labels:
+    blueprints.goauthentik.io/instantiate: "true"
+entries:
+  # ==========================================
+  # OAuth2/OIDC Provider for Open WebUI
+  # ==========================================
+  # Enables native OIDC login and user auto-provisioning in Open WebUI.
+  # Caddy forward-auth is retained as a defense-in-depth outer layer.
+  #
+  # Open WebUI OIDC env vars (in chat/compose.yml) point to this provider.
+  # Redirect URI must match exactly what Open WebUI sends after login.
+  #
+  # Applied by init-authentik.sh when ENABLE_OPENWEBUI_OIDC=true.
+  # ==========================================
+  - model: authentik_providers_oauth2.oauth2provider
+    identifiers:
+      name: "Open WebUI OIDC Provider"
+    attrs:
+      client_id: "${OPENWEBUI_OIDC_CLIENT_ID}"
+      client_secret: "${OPENWEBUI_OIDC_CLIENT_SECRET}"
+      client_type: confidential
+      # ga.10 (#OIDC-grant-types): Authentik 2026.5.x requires grant_types to be
+      # set explicitly. An empty list rejects EVERY authorize with
+      # "invalid_request / request is otherwise malformed" BEFORE the app policy
+      # check — silently breaking SSO login for this provider. Must be present.
+      grant_types:
+        - authorization_code
+        - refresh_token
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      redirect_uris:
+        - matching_mode: strict
+          url: "https://${OPENWEBUI_DOMAIN}/oauth/oidc/callback"
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      access_code_validity: "minutes=1"
+      access_token_validity: "hours=24"
+      # An INACTIVITY limit, not a lifetime: every refresh issues a new refresh
+      # token valid for this long from now and revokes the old one
+      # (refresh_token_threshold left at its default), so the window SLIDES.
+      # Open WebUI refreshes on every use once the access token has run out:
+      # the person's chats, their API keys, and every run of their Open WebUI
+      # automations, which run without the person. Signing out of Open WebUI
+      # revokes nothing, and neither Authentik's refresh nor an automation run
+      # re-checks group or application access. So the 7 days count from the
+      # last use by the person OR by any of their automations; an automation
+      # that runs at least weekly keeps it alive indefinitely. What ends it:
+      # deactivating or deleting the user in Authentik (at once); deleting
+      # their automations and waiting 7 days; or turning automations off
+      # box-wide in Open WebUI. 7 days is the decided bound (#3558).
+      refresh_token_validity: "days=7"
+      include_claims_in_id_token: true
+      # MCP gateway (system_oauth): Open WebUI forwards the chat user's access
+      # token from this provider, and mcp-manager takes the token's `sub` as
+      # the person. Both are set EXPLICITLY to Authentik's defaults (as for
+      # OpenBao, 38-openbao.yaml): hashed_user_id is the user's `uid`, the key
+      # every personal MCP credential is stored under; per_provider makes the
+      # issuer https://<AUTHENTIK_DOMAIN>/application/o/openwebui-oidc/, which
+      # the gateway compares exactly. An upstream default change must not
+      # move either.
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'email'"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'profile'"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'openid'"]]
+        # True SSO group->role mapping (#33): emit the `groups` claim so Open WebUI
+        # can map the SSO admin group -> owui admin (ENABLE_OAUTH_ROLE_MANAGEMENT).
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "razzfazz.ai OAuth Mapping: groups"]]
+        # #2473 D6: the knowledge-scope claim `rzfz_kb_groups` (Open WebUI's group sync).
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "razzfazz.ai OAuth Mapping: knowledge scopes"]]
+        # #3558: Authentik keeps only the requested scopes that a mapping on
+        # this provider names, and issues a refresh token only when
+        # offline_access survives that. Open WebUI requests it
+        # (modules/chat/compose.yml OAUTH_SCOPES) and refreshes the sign-in
+        # token with it, so MCP tool servers that sign in as the user keep
+        # working past access_token_validity, until refresh_token_validity
+        # (above: a sliding inactivity limit) runs out.
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'offline_access'"]]
+
+  # Application entry — not shown in user portal (Caddy already proxies this via forward-auth)
+  # Required to link the OIDC provider to an Authentik application object.
+  - model: authentik_core.application
+    identifiers:
+      slug: openwebui-oidc
+    attrs:
+      name: Open WebUI (OIDC)
+      provider: !Find [authentik_providers_oauth2.oauth2provider, [name, "Open WebUI OIDC Provider"]]
+      meta_description: "Open WebUI native OIDC authentication provider (internal)"
+      policy_engine_mode: any
+      open_in_new_tab: false
+      group: ""
